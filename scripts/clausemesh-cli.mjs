@@ -6,6 +6,7 @@
  *   node scripts/clausemesh-cli.mjs --files ./spa.pdf ./sideletter.pdf ./escrow.md --question "Find overrides"
  */
 import fs from 'node:fs';
+import http2 from 'node:http2';
 import path from 'node:path';
 
 if (!process.env.SUBQ_API_KEY && fs.existsSync('.env.local')) {
@@ -25,6 +26,44 @@ const getArg = (flag) => {
   const i = args.indexOf(flag);
   return i >= 0 ? args[i + 1] : null;
 };
+
+async function requestHttpsHttp2(urlStr, method, headers, bodyStr) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const client = http2.connect(u.origin);
+    const pingTimer = setInterval(() => {
+      if (!client.closed && !client.destroyed) {
+        try { client.ping(() => {}); } catch {}
+      }
+    }, 20_000);
+    const cleanup = () => {
+      clearInterval(pingTimer);
+      try { client.close(); } catch {}
+    };
+    client.on('error', (err) => { cleanup(); reject(err); });
+    const lowerHeaders = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (k.toLowerCase() !== 'connection') lowerHeaders[k.toLowerCase()] = v;
+    }
+    const req = client.request({ ':method': method, ':path': `${u.pathname}${u.search}`, ...lowerHeaders });
+    let status = 0;
+    const chunks = [];
+    req.on('response', (h) => { status = Number(h[':status'] || 0); });
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      cleanup();
+      const raw = Buffer.concat(chunks).toString('utf8');
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        text: async () => raw,
+      });
+    });
+    req.on('error', (err) => { cleanup(); reject(err); });
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
 
 async function runPresetViaLocalServerOrDirect() {
   const filesIdx = args.indexOf('--files');
@@ -100,11 +139,11 @@ async function runPresetViaLocalServerOrDirect() {
 
   const presetId = getArg('--preset') || 'ma-acquisition-room';
   const target = (process.env.CLAUSEMESH_URL || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-  const res = await fetch(`${target}/api/audit`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Connection: 'close' },
-    body: JSON.stringify({ mode: 'preset', presetId, reasoningEffort: 'low' }),
-  });
+  const auditUrl = `${target}/api/audit`;
+  const payloadStr = JSON.stringify({ mode: 'preset', presetId, reasoningEffort: 'low' });
+  const res = auditUrl.startsWith('https://')
+    ? await requestHttpsHttp2(auditUrl, 'POST', { 'content-type': 'application/json' }, payloadStr)
+    : await fetch(auditUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payloadStr });
   const bodyText = await res.text();
   let body = {};
   try {
