@@ -3,6 +3,7 @@ import {
   checkRateLimit,
   createOwnershipToken,
   getClientRateKey,
+  isValidSubqId,
   SESSION_COOKIE_NAME,
   verifyOwnershipToken,
   verifySignedSessionCookie,
@@ -12,15 +13,27 @@ import { askCorpusFollowUp, getSubqConfig } from '@/lib/subq-client';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 180;
 
+const MAX_FOLLOWUP_BODY_BYTES = 32_768;
+
 export async function POST(req: NextRequest) {
   const rateKey = `followup:${getClientRateKey(req)}`;
   if (!checkRateLimit(rateKey, 20, 60_000)) {
     return NextResponse.json({ error: 'Rate limit exceeded.' }, { status: 429 });
   }
 
+  let rawText: string;
+  try {
+    rawText = await req.text();
+  } catch {
+    return NextResponse.json({ error: 'Unable to read request body.' }, { status: 400 });
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_FOLLOWUP_BODY_BYTES) {
+    return NextResponse.json({ error: 'Follow-up payload exceeds 32 KB limit.' }, { status: 413 });
+  }
+
   let raw: unknown;
   try {
-    raw = await req.json();
+    raw = JSON.parse(rawText);
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
   }
@@ -50,6 +63,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: res.error }, { status: 502 });
   }
 
-  const nextOwnershipToken = createOwnershipToken(res.data.responseId, sessionId!);
-  return NextResponse.json({ ok: true, ownershipToken: nextOwnershipToken, ...res.data });
+  const nextResponseId = isValidSubqId(res.data.responseId) ? res.data.responseId : previousResponseId;
+  const nextOwnershipToken = createOwnershipToken(nextResponseId, sessionId!);
+  return NextResponse.json({ ok: true, ownershipToken: nextOwnershipToken, ...res.data, responseId: nextResponseId });
 }

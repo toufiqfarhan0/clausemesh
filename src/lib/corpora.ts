@@ -1,6 +1,6 @@
 import type { CorpusPreset } from '@/types/clausemesh';
 
-export const CORPUS_PRESETS: CorpusPreset[] = [
+const RAW_CORPUS_PRESETS: CorpusPreset[] = [
   {
     id: 'ma-acquisition-room',
     title: 'Northstar / HelioData M&A Data Room',
@@ -277,6 +277,11 @@ export const CORPUS_PRESETS: CorpusPreset[] = [
     ],
   },
 ];
+
+export const CORPUS_PRESETS: CorpusPreset[] = RAW_CORPUS_PRESETS.map((preset) => ({
+  ...preset,
+  documents: preset.documents.map((d) => ({ ...d, charCount: d.content.length })),
+}));
 
 export function getCorpusPresetById(id: string): CorpusPreset | undefined {
   return CORPUS_PRESETS.find((p) => p.id === id);

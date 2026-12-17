@@ -8,9 +8,10 @@ import {
   createOwnershipToken,
   createSignedSession,
   getClientRateKey,
+  isValidSubqId,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_SECONDS,
-  verifyOwnershipToken,
+  verifyFileOwnershipToken,
   verifySignedSessionCookie,
 } from '@/lib/session-auth';
 import {
@@ -35,7 +36,8 @@ interface CustomDocInput {
 
 const FILE_ID_RE = /^file_[A-Za-z0-9_-]{8,128}$/;
 
-const MAX_AUDIT_BODY_BYTES = 16 * 1024 * 1024;
+// Vercel Functions enforce a 4.5 MB request body ceiling
+const MAX_AUDIT_BODY_BYTES = 4_400_000;
 const MAX_TOTAL_CORPUS_CHARS = 13_200_000;
 
 export async function POST(req: NextRequest) {
@@ -46,12 +48,22 @@ export async function POST(req: NextRequest) {
 
   const contentLen = Number(req.headers.get('content-length') || '0');
   if (Number.isFinite(contentLen) && contentLen > MAX_AUDIT_BODY_BYTES) {
-    return NextResponse.json({ error: 'Audit payload exceeds 16 MB request limit.' }, { status: 413 });
+    return NextResponse.json({ error: 'Audit payload exceeds 4.4 MB request limit.' }, { status: 413 });
+  }
+
+  let rawText: string;
+  try {
+    rawText = await req.text();
+  } catch {
+    return NextResponse.json({ error: 'Unable to read request body.' }, { status: 400 });
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_AUDIT_BODY_BYTES) {
+    return NextResponse.json({ error: 'Audit payload exceeds 4.4 MB request limit.' }, { status: 413 });
   }
 
   let rawBody: unknown;
   try {
-    rawBody = await req.json();
+    rawBody = JSON.parse(rawText);
   } catch {
     return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
   }
@@ -107,21 +119,29 @@ export async function POST(req: NextRequest) {
         );
       }
       const rawFileId = typeof item.nativeFileId === 'string' && item.nativeFileId.trim() ? item.nativeFileId.trim() : undefined;
+      let estimatedBinaryTokens: number | undefined;
       if (rawFileId) {
         if (!FILE_ID_RE.test(rawFileId)) {
           return NextResponse.json({ error: 'Invalid nativeFileId format.' }, { status: 400 });
         }
-        if (!verifyOwnershipToken(item.fileOwnershipToken, rawFileId, callerSession)) {
+        const verifiedFile = verifyFileOwnershipToken(item.fileOwnershipToken, rawFileId, callerSession);
+        if (!verifiedFile.valid) {
           return NextResponse.json({ error: 'Unauthorized nativeFileId ownership token.' }, { status: 403 });
+        }
+        if (!content.trim()) {
+          estimatedBinaryTokens = verifiedFile.estimatedTokens;
         }
       }
       const nativeFileId = rawFileId;
       if (!content.trim() && !nativeFileId) {
         return NextResponse.json({ error: `Document "${name}" has neither text content nor native file_id.` }, { status: 400 });
       }
+      const inferredPages = estimatedBinaryTokens
+        ? Math.max(1, Math.min(2000, Math.ceil(estimatedBinaryTokens / 500)))
+        : Math.max(1, Math.ceil(content.length / 2400));
       const pages = typeof item.pageCount === 'number' && Number.isFinite(item.pageCount) && item.pageCount >= 1
         ? Math.min(2000, Math.round(item.pageCount))
-        : Math.max(1, Math.ceil(content.length / 2400));
+        : inferredPages;
       parsedDocs.push({
         id: `custom-${i + 1}`,
         name,
@@ -132,6 +152,7 @@ export async function POST(req: NextRequest) {
         sha256Short: createHash('sha256').update(content || nativeFileId || name).digest('hex').slice(0, 7),
         nativeFileId,
         mimeType: typeof item.mimeType === 'string' ? item.mimeType.slice(0, 80) : undefined,
+        estimatedBinaryTokens,
       });
     }
     const rawTitle = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 140) : 'Custom Legal & Policy Corpus';
@@ -172,23 +193,27 @@ export async function POST(req: NextRequest) {
 
   const ragBaseline = runCorpusRagBaseline(corpus, question, 5);
 
-  const savantRes = await analyzeCorpusWithSavant(packedRes.data, config, effort, req.signal);
+  // Run full-corpus Savant synthesis and parallel Snap document radar simultaneously
+  const [savantRes, snapRes] = await Promise.all([
+    analyzeCorpusWithSavant(packedRes.data, config, effort, req.signal),
+    scoreDocumentsWithSnap(corpus, question, config, req.signal),
+  ]);
   if (!savantRes.ok) {
     return NextResponse.json({ error: savantRes.error }, { status: 502 });
   }
-
-  const [snapRes, verified] = await Promise.all([
-    scoreDocumentsWithSnap(corpus, question, config, req.signal),
-    verifyFindingsWithSnap(
-      savantRes.data.analysis.contradictions,
-      savantRes.data.analysis.omissions,
-      config,
-      req.signal,
-    ),
-  ]);
   if (!snapRes.ok) {
     return NextResponse.json({ error: snapRes.error }, { status: 502 });
   }
+  if (!isValidSubqId(savantRes.data.responseId)) {
+    return NextResponse.json({ error: 'SubQ Savant returned invalid responseId.' }, { status: 502 });
+  }
+
+  const verified = await verifyFindingsWithSnap(
+    savantRes.data.analysis.contradictions,
+    savantRes.data.analysis.omissions,
+    config,
+    req.signal,
+  );
   const snapScores = snapRes.data;
 
   const existingSession = verifySignedSessionCookie(req.cookies.get(SESSION_COOKIE_NAME)?.value);
@@ -216,6 +241,7 @@ export async function POST(req: NextRequest) {
     ragBaseline,
     usage: savantRes.data.usage,
     followUps: [],
+    ...(verified.snapWarnings.length > 0 ? { snapWarnings: verified.snapWarnings } : {}),
   };
 
   const response = NextResponse.json(result);
