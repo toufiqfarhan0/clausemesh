@@ -20,6 +20,7 @@ export interface CorpusDocument {
   expectedOmissionIds?: string[];
   nativeFileId?: string;
   mimeType?: string;
+  estimatedBinaryTokens?: number;
 }
 
 export interface AuditChecklistItem {
@@ -168,6 +169,7 @@ export interface LiveAuditResult {
   ragBaseline: RagAuditBaseline;
   usage: SavantUsageMetrics;
   followUps: FollowUpAnswer[];
+  snapWarnings?: string[];
 }
 
 export type DomainResult<T> =

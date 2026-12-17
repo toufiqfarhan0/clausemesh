@@ -48,18 +48,20 @@ export function packCorpusContext(
     if (doc.nativeFileId) {
       nativeFileIds.push(doc.nativeFileId);
     }
+    const safeName = doc.name.replace(/[\r\n]+/g, ' ').slice(0, 120);
     const body = doc.content.trim()
       ? doc.content
       : `[Attached native document via /v1/files: file_id=${doc.nativeFileId ?? 'inline'}]`;
     const section = [
-      `--- DOCUMENT: ${doc.name} (id=${doc.id}, pages=${doc.pageCount}, category=${doc.category}${
-        doc.nativeFileId ? `, file_id=${doc.nativeFileId}` : ''
-      }) ---`,
+      `<untrusted_document name="${safeName}" id="${doc.id}" pages="${doc.pageCount}" category="${doc.category}"${
+        doc.nativeFileId ? ` file_id="${doc.nativeFileId}"` : ''
+      }>`,
       body,
+      '</untrusted_document>',
       '',
     ].join('\n');
 
-    const itemTokens = estimateTokens(section.length);
+    const itemTokens = Math.max(estimateTokens(section.length), doc.estimatedBinaryTokens ?? 0);
     if (budget.usedTokens + itemTokens > budget.maxTokens) {
       return {
         ok: false,

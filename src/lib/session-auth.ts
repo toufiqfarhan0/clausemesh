@@ -5,7 +5,7 @@ export const SESSION_COOKIE_NAME = 'cm_session';
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24;
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const RESPONSE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const RESOURCE_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const MAX_RATE_BUCKETS = 512;
 
 declare global {
@@ -51,26 +51,35 @@ function constantTimeMatch(provided: string, expected: string): boolean {
 
 export function createSignedSession(): { sessionId: string; cookieValue: string } {
   const sessionId = randomBytes(16).toString('base64url');
-  return { sessionId, cookieValue: `${sessionId}.${signPayload('clausemesh-session-v1', sessionId)}` };
+  const exp = Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS;
+  const sig = signPayload('clausemesh-session-v1', `${sessionId}:${exp}`);
+  return { sessionId, cookieValue: `${sessionId}.${exp}.${sig}` };
 }
 
 export function verifySignedSessionCookie(rawValue?: string | null): string | null {
   if (!rawValue || typeof rawValue !== 'string') return null;
-  const dotIdx = rawValue.indexOf('.');
-  if (dotIdx <= 0) return null;
-  const sessionId = rawValue.slice(0, dotIdx);
-  const providedSig = rawValue.slice(dotIdx + 1);
-  if (!SESSION_ID_RE.test(sessionId) || !providedSig) return null;
+  const parts = rawValue.split('.');
+  if (parts.length !== 3) return null;
+  const [sessionId, expStr, providedSig] = parts;
+  if (!sessionId || !expStr || !providedSig || !SESSION_ID_RE.test(sessionId)) return null;
+  const exp = Number(expStr);
+  if (!Number.isInteger(exp) || exp < Math.floor(Date.now() / 1000)) return null;
 
-  const expectedSig = signPayload('clausemesh-session-v1', sessionId);
+  const expectedSig = signPayload('clausemesh-session-v1', `${sessionId}:${exp}`);
   return constantTimeMatch(providedSig, expectedSig) ? sessionId : null;
 }
 
+export function isValidSubqId(id: unknown): id is string {
+  return typeof id === 'string' && RESOURCE_ID_RE.test(id);
+}
+
 export function createOwnershipToken(responseId: string, sessionId: string): string {
-  if (!RESPONSE_ID_RE.test(responseId) || !SESSION_ID_RE.test(sessionId)) {
+  if (!RESOURCE_ID_RE.test(responseId) || !SESSION_ID_RE.test(sessionId)) {
     throw new Error('Cannot issue ownership token for invalid responseId or sessionId');
   }
-  return signPayload('clausemesh-owner-v1', `${responseId}:${sessionId}`);
+  const exp = Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS;
+  const sig = signPayload('clausemesh-owner-v1', `${responseId}:${sessionId}:${exp}`);
+  return `${exp}.${sig}`;
 }
 
 export function verifyOwnershipToken(
@@ -78,19 +87,57 @@ export function verifyOwnershipToken(
   responseId: string,
   callerSessionId: string | null,
 ): boolean {
-  if (typeof token !== 'string' || !callerSessionId || !RESPONSE_ID_RE.test(responseId)) {
+  if (typeof token !== 'string' || !callerSessionId || !RESOURCE_ID_RE.test(responseId)) {
     return false;
   }
   if (!SESSION_ID_RE.test(callerSessionId)) return false;
-  const expected = signPayload('clausemesh-owner-v1', `${responseId}:${callerSessionId}`);
-  return constantTimeMatch(token, expected);
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return false;
+  const expStr = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  const exp = Number(expStr);
+  if (!Number.isInteger(exp) || exp < Math.floor(Date.now() / 1000) || !sig) return false;
+
+  const expected = signPayload('clausemesh-owner-v1', `${responseId}:${callerSessionId}:${exp}`);
+  return constantTimeMatch(sig, expected);
+}
+
+export function createFileOwnershipToken(fileId: string, sessionId: string, estimatedTokens: number): string {
+  if (!RESOURCE_ID_RE.test(fileId) || !SESSION_ID_RE.test(sessionId)) {
+    throw new Error('Cannot issue file ownership token for invalid fileId or sessionId');
+  }
+  const exp = Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS;
+  const safeEst = Math.max(128, Math.round(estimatedTokens));
+  const sig = signPayload('clausemesh-file-v1', `${fileId}:${sessionId}:${exp}:${safeEst}`);
+  return `${exp}.${safeEst}.${sig}`;
+}
+
+export function verifyFileOwnershipToken(
+  token: unknown,
+  fileId: string,
+  callerSessionId: string | null,
+): { valid: boolean; estimatedTokens: number } {
+  if (typeof token !== 'string' || !callerSessionId || !RESOURCE_ID_RE.test(fileId)) {
+    return { valid: false, estimatedTokens: 0 };
+  }
+  if (!SESSION_ID_RE.test(callerSessionId)) return { valid: false, estimatedTokens: 0 };
+  const parts = token.split('.');
+  if (parts.length !== 3) return { valid: false, estimatedTokens: 0 };
+  const [expStr, estStr, sig] = parts;
+  const exp = Number(expStr);
+  const est = Number(estStr);
+  if (!Number.isInteger(exp) || exp < Math.floor(Date.now() / 1000) || !Number.isInteger(est) || est < 1 || !sig) {
+    return { valid: false, estimatedTokens: 0 };
+  }
+  const expected = signPayload('clausemesh-file-v1', `${fileId}:${callerSessionId}:${exp}:${est}`);
+  return constantTimeMatch(sig, expected) ? { valid: true, estimatedTokens: est } : { valid: false, estimatedTokens: 0 };
 }
 
 export function getClientRateKey(req: NextRequest): string {
   const vercelIp = req.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim();
   const realIp = req.headers.get('x-real-ip')?.trim();
   const forwarded = req.headers.get('x-forwarded-for')?.split(',').pop()?.trim();
-  return vercelIp || realIp || forwarded || 'local';
+  return (vercelIp || realIp || forwarded || 'local').slice(0, 64);
 }
 
 export function checkRateLimit(key: string, maxPerWindow: number, windowMs = 60_000): boolean {
