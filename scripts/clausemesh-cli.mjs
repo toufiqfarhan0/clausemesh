@@ -20,11 +20,6 @@ if (!process.env.SUBQ_API_KEY && fs.existsSync('.env.local')) {
 const API_KEY = (process.env.SUBQ_API_KEY || '').trim();
 const BASE_URL = (process.env.SUBQ_BASE_URL || 'https://api.subq.ai/v1').replace(/\/+$/, '');
 
-if (!API_KEY) {
-  console.error('Missing SUBQ_API_KEY environment variable.');
-  process.exit(1);
-}
-
 const args = process.argv.slice(2);
 const getArg = (flag) => {
   const i = args.indexOf(flag);
@@ -35,6 +30,15 @@ async function runPresetViaLocalServerOrDirect() {
   const filesIdx = args.indexOf('--files');
   const question = getArg('--question') || 'Find all cross-document contradictions and missing clauses.';
   if (filesIdx >= 0) {
+    if (!API_KEY) {
+      console.error('Missing SUBQ_API_KEY environment variable for direct --files upload.');
+      process.exit(1);
+    }
+    const baseParsed = new URL(BASE_URL);
+    if (baseParsed.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(baseParsed.hostname)) {
+      console.error('SUBQ_BASE_URL must use https:// (or localhost http://).');
+      process.exit(2);
+    }
     const paths = [];
     for (let i = filesIdx + 1; i < args.length && !args[i].startsWith('--'); i += 1) {
       paths.push(args[i]);
@@ -78,7 +82,18 @@ async function runPresetViaLocalServerOrDirect() {
         max_output_tokens: 4000,
       }),
     });
-    const json = await respRes.json();
+    const text = await respRes.text();
+    let json = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      console.error(`/v1/responses failed (HTTP ${respRes.status}) with non-JSON body.`);
+      process.exit(1);
+    }
+    if (!respRes.ok) {
+      console.error(`/v1/responses failed (HTTP ${respRes.status}):`, json);
+      process.exit(1);
+    }
     console.log(JSON.stringify({ id: json.id, usage: json.usage, output: json.output_text || json.output }, null, 2));
     return;
   }
@@ -87,10 +102,17 @@ async function runPresetViaLocalServerOrDirect() {
   const target = (process.env.CLAUSEMESH_URL || 'http://127.0.0.1:3000').replace(/\/+$/, '');
   const res = await fetch(`${target}/api/audit`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Connection: 'close' },
     body: JSON.stringify({ mode: 'preset', presetId, reasoningEffort: 'low' }),
   });
-  const body = await res.json();
+  const bodyText = await res.text();
+  let body = {};
+  try {
+    body = bodyText ? JSON.parse(bodyText) : {};
+  } catch {
+    console.error(`Audit error (${res.status}): non-JSON response`);
+    process.exit(1);
+  }
   if (!res.ok) {
     console.error(`Audit error (${res.status}):`, body);
     process.exit(1);

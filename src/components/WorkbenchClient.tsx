@@ -62,6 +62,13 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
 
   const [followUpQ, setFollowUpQ] = useState<string>('');
   const [followUpLoading, setFollowUpLoading] = useState<boolean>(false);
+  const auditAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      auditAbortRef.current?.abort();
+    };
+  }, []);
 
   const activePreset = specs.find((s) => s.preset.id === selectedPresetId)?.preset ?? defaultPreset;
 
@@ -126,7 +133,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
     setUploading(true);
     setErrorMsg(null);
     try {
-      const additions: UploadedDocItem[] = [];
+      setMode('custom');
       for (const file of Array.from(fileList)) {
         const fd = new FormData();
         fd.append('file', file);
@@ -150,7 +157,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
         if (!res.ok || !json.fileId) {
           throw new Error(json.error || `Failed to upload ${file.name} via /v1/files.`);
         }
-        additions.push({
+        const item: UploadedDocItem = {
           localId: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           name: json.filename || file.name,
           content: json.extractedText || '',
@@ -158,10 +165,9 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
           fileOwnershipToken: json.fileOwnershipToken,
           mimeType: json.mimeType,
           bytes: json.bytes,
-        });
+        };
+        setUploadedDocs((prev) => [...prev, item]);
       }
-      setUploadedDocs((prev) => [...prev, ...additions]);
-      setMode('custom');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Native file upload failed.');
     } finally {
@@ -170,6 +176,10 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
   };
 
   const runLiveAudit = async () => {
+    if (running) return;
+    auditAbortRef.current?.abort();
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
     setRunning(true);
     setErrorMsg(null);
     try {
@@ -202,6 +212,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
       const res = await fetch('/api/audit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify(payload),
       });
       const rawText = await res.text();
@@ -214,6 +225,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
       if (!res.ok) {
         throw new Error(json.error || `Audit failed with HTTP ${res.status}`);
       }
+      if (auditAbortRef.current !== controller) return;
       setAuditedDocsSnapshot(docsSnap);
       setResult(json);
       const firstEdge = json.analysis.contradictions[0] ?? null;
@@ -231,15 +243,20 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
       );
       setActiveTab('matrix');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Live audit request failed.');
+      if ((err as Error).name !== 'AbortError') {
+        setErrorMsg(err instanceof Error ? err.message : 'Live audit request failed.');
+      }
     } finally {
-      setRunning(false);
+      if (auditAbortRef.current === controller) {
+        auditAbortRef.current = null;
+        setRunning(false);
+      }
     }
   };
 
   const handleFollowUp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!result || !followUpQ.trim()) return;
+    if (running || followUpLoading || !result || !followUpQ.trim()) return;
     const activeRunId = result.runId;
     const askedQuestion = followUpQ.trim();
     setFollowUpLoading(true);
@@ -369,8 +386,9 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
             <div className="mt-5 grid grid-cols-2 gap-2 rounded-full border border-[var(--color-rule)] bg-[var(--color-paper-2)] p-1">
               <button
                 type="button"
+                disabled={running || uploading}
                 onClick={() => setMode('preset')}
-                className={`min-h-[38px] rounded-full text-[13px] font-medium transition-colors ${
+                className={`min-h-[38px] rounded-full text-[13px] font-medium transition-colors disabled:opacity-50 ${
                   mode === 'preset'
                     ? 'bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
                     : 'text-[var(--color-ink-2)] hover:text-[var(--color-ink)]'
@@ -380,8 +398,9 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
               </button>
               <button
                 type="button"
+                disabled={running || uploading}
                 onClick={() => setMode('custom')}
-                className={`min-h-[38px] rounded-full text-[13px] font-medium transition-colors ${
+                className={`min-h-[38px] rounded-full text-[13px] font-medium transition-colors disabled:opacity-50 ${
                   mode === 'custom'
                     ? 'bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
                     : 'text-[var(--color-ink-2)] hover:text-[var(--color-ink)]'
@@ -402,8 +421,9 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
                     <button
                       key={s.preset.id}
                       type="button"
+                      disabled={running}
                       onClick={() => setSelectedPresetId(s.preset.id)}
-                      className={`w-full rounded-[12px] border p-3.5 text-left transition-colors ${
+                      className={`w-full rounded-[12px] border p-3.5 text-left transition-colors disabled:opacity-60 ${
                         chosen
                           ? 'border-[var(--color-accent)] bg-white/[0.06]'
                           : 'border-[var(--color-rule)] bg-white/[0.02] hover:bg-white/[0.04]'
@@ -413,7 +433,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
                         <span className="text-[14px] font-medium text-[var(--color-ink)]">
                           {s.preset.title}
                         </span>
-                        <span className="num text-[12px] text-[var(--color-accent)]">
+                        <span className="num shrink-0 whitespace-nowrap text-[12px] text-[var(--color-accent)]">
                           {s.preset.documents.length} files
                         </span>
                       </div>
@@ -812,9 +832,9 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
                               }
                               className="rounded-[10px] border border-white/[0.07] bg-white/[0.03] p-3.5 text-left transition-colors hover:border-[var(--color-accent)]/50"
                             >
-                              <p className="m-0 flex items-center justify-between text-[12px] font-medium text-[var(--color-accent)]">
-                                <span>{edge.docA} · {edge.pageA}</span>
-                                <span className="text-[11px] opacity-80">Inspect page -&gt;</span>
+                              <p className="m-0 flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--color-accent)]">
+                                <span className="truncate">{edge.docA} · {edge.pageA}</span>
+                                <span className="shrink-0 whitespace-nowrap text-[11px] opacity-80">Inspect page -&gt;</span>
                               </p>
                               <p className="mt-1.5 text-[13px] text-[var(--color-ink)]">&ldquo;{edge.quoteA}&rdquo;</p>
                             </button>
@@ -831,9 +851,9 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
                               }
                               className="rounded-[10px] border border-[var(--color-accent-2)]/25 bg-[rgba(244,186,135,0.06)] p-3.5 text-left transition-colors hover:border-[var(--color-accent-2)]/70"
                             >
-                              <p className="m-0 flex items-center justify-between text-[12px] font-medium text-[var(--color-accent-2)]">
-                                <span>{edge.docB} · {edge.pageB}</span>
-                                <span className="text-[11px] opacity-80">Inspect page -&gt;</span>
+                              <p className="m-0 flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--color-accent-2)]">
+                                <span className="truncate">{edge.docB} · {edge.pageB}</span>
+                                <span className="shrink-0 whitespace-nowrap text-[11px] opacity-80">Inspect page -&gt;</span>
                               </p>
                               <p className="mt-1.5 text-[13px] text-[var(--color-ink)]">&ldquo;{edge.quoteB}&rdquo;</p>
                             </button>
@@ -852,9 +872,9 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
                               }
                               className="mt-3 w-full rounded-[10px] border border-white/[0.07] bg-white/[0.03] p-3.5 text-left transition-colors hover:border-[var(--color-accent)]/50"
                             >
-                              <p className="m-0 flex items-center justify-between text-[12px] font-medium text-[var(--color-ink-2)]">
-                                <span>{edge.docC} · {edge.pageC}</span>
-                                <span className="text-[11px] opacity-80">Inspect page -&gt;</span>
+                              <p className="m-0 flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--color-ink-2)]">
+                                <span className="truncate">{edge.docC} · {edge.pageC}</span>
+                                <span className="shrink-0 whitespace-nowrap text-[11px] opacity-80">Inspect page -&gt;</span>
                               </p>
                               <p className="mt-1.5 text-[13px] text-[var(--color-ink)]">&ldquo;{edge.quoteC}&rdquo;</p>
                             </button>
@@ -1046,7 +1066,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
                     />
                     <button
                       type="submit"
-                      disabled={followUpLoading || !followUpQ.trim()}
+                      disabled={running || followUpLoading || !followUpQ.trim()}
                       className="dusk-btn px-5 text-[14px]"
                     >
                       <PaperPlaneRight size={15} className="mr-1.5" aria-hidden="true" />
