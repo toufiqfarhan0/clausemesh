@@ -321,7 +321,7 @@ describe('ClauseMesh /api/files, SubQ SSE/Snap client, and /api/audit edge guard
       emit('Auditing corpus');
       return { status: 200, body: { runId: 'cm_ndjson' } };
     });
-    expect(ndRes.headers.get('content-type')).toContain('application/x-ndjson');
+    expect(ndRes.headers.get('content-type')).toContain('text/event-stream');
     const ndText = await ndRes.text();
     expect(ndText).toContain('"type":"status"');
     expect(ndText).toContain('"runId":"cm_ndjson"');

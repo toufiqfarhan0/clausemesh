@@ -142,8 +142,8 @@ async function runPresetViaLocalServerOrDirect() {
   const auditUrl = `${target}/api/audit`;
   const payloadStr = JSON.stringify({ mode: 'preset', presetId, reasoningEffort: 'low' });
   const res = auditUrl.startsWith('https://')
-    ? await requestHttpsHttp2(auditUrl, 'POST', { 'content-type': 'application/json', accept: 'application/x-ndjson, application/json' }, payloadStr)
-    : await fetch(auditUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson, application/json' }, body: payloadStr });
+    ? await requestHttpsHttp2(auditUrl, 'POST', { 'content-type': 'application/json', accept: 'text/event-stream, application/x-ndjson, application/json' }, payloadStr)
+    : await fetch(auditUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/x-ndjson, application/json' }, body: payloadStr });
   const bodyText = await res.text();
   let effectiveStatus = res.status;
   let body = {};
@@ -151,8 +151,10 @@ async function runPresetViaLocalServerOrDirect() {
     const lines = bodyText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     let parsed = null;
     for (let idx = lines.length - 1; idx >= 0; idx -= 1) {
+      const clean = lines[idx].startsWith('data:') ? lines[idx].slice(5).trim() : lines[idx];
+      if (!clean || clean === '[DONE]') continue;
       try {
-        const frame = JSON.parse(lines[idx]);
+        const frame = JSON.parse(clean);
         if (frame && frame.type === 'result' && 'body' in frame) {
           effectiveStatus = frame.status ?? res.status;
           parsed = frame.body;

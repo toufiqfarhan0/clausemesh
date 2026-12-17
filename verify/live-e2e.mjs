@@ -7,8 +7,10 @@ function parseResponsePayload(text, httpStatus) {
   if (!text) return { status: httpStatus, json: null };
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const clean = lines[i].startsWith('data:') ? lines[i].slice(5).trim() : lines[i];
+    if (!clean || clean === '[DONE]') continue;
     try {
-      const parsed = JSON.parse(lines[i]);
+      const parsed = JSON.parse(clean);
       if (parsed && parsed.type === 'result' && 'body' in parsed) {
         return { status: parsed.status ?? httpStatus, json: parsed.body };
       }
@@ -127,7 +129,7 @@ async function run() {
   // Live full corpus audit test
   const liveAudit = await fetchJson('/api/audit', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson, application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/x-ndjson, application/json' },
     body: JSON.stringify({ mode: 'preset', presetId: 'ma-acquisition-room', reasoningEffort: 'low' }),
   });
   assert.equal(liveAudit.status, 200, `Live audit failed: ${JSON.stringify(liveAudit.json)}`);
