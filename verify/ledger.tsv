@@ -1,0 +1,2 @@
+id	kind	property	covers	covers_hash	command	level	red	status	checked_at	commit	ran_hash
+budget-ledger	invariant	Corpus budget never exceeds 3.8M cap or transitions backward from sealed	src/lib/budget-state.mjs	724165bd4f24bbb8	npx vitest run tests/core.test.ts	bounded	verify/red/budget-ledger.txt	holds	2026-12-16T15:25:25Z	no-commit	724165bd4f24bbb8

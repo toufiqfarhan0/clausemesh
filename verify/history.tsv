@@ -1,0 +1,4 @@
+ts	id	event	commit	hash	note	result
+2026-12-16T15:25:25Z	budget-ledger	add	no-commit	724165bd4f24bbb8	Corpus budget never exceeds 3.8M cap or transitions backward from sealed	unchecked
+2026-12-16T15:25:25Z	budget-ledger	run	no-commit	724165bd4f24bbb8	exit 0, 6 s	holds
+2026-12-16T15:30:00Z	budget-ledger	mutate	no-commit	724165bd4f24bbb8	killed 34, survived 6, invalid 0. 40 planted of 55 possible, seed 1. Report in verify/mutation/budget-ledger.txt	killed 34 of 40
