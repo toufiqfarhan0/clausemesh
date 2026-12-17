@@ -4,6 +4,14 @@
 @tailwind utilities;
 
 :root {
+  --font-display: 'Wix Madefor Display Variable';
+  --font-body: 'Wix Madefor Text Variable';
+  --font-pitch-sans: 'Space Grotesk Variable';
+  --font-pitch-mono: 'JetBrains Mono Variable';
+  --font-mat-display: 'Bricolage Grotesque Variable';
+  --font-mat-body: 'DM Sans Variable';
+  --font-mat-mono: 'DM Mono';
+
   --color-paper: #0e1017;
   --color-paper-2: #151820;
   --color-paper-3: #1e212a;
