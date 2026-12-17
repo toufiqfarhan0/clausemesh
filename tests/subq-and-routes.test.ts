@@ -8,8 +8,10 @@ import {
   askCorpusFollowUp,
   getSubqConfig,
   scoreDocumentsWithSnap,
+  uploadNativeFileToSubq,
   verifyFindingsWithSnap,
 } from '@/lib/subq-client';
+import { createFileOwnershipToken, createSignedSession } from '@/lib/session-auth';
 import { getCorpusPresetById } from '@/lib/corpora';
 import { packCorpusContext } from '@/lib/corpus-packer';
 
@@ -111,7 +113,7 @@ describe('ClauseMesh /api/files, SubQ SSE/Snap client, and /api/audit edge guard
     );
     const errRes = await analyzeCorpusWithSavant(packed.data, cfg, 'low');
     expect(errRes.ok).toBe(false);
-    if (!errRes.ok) expect(errRes.error).toContain('Upstream quota exceeded');
+    if (!errRes.ok) expect(errRes.error).toContain('upstream stream error event');
 
     // 2. Full /api/audit -> /api/followup end-to-end mocked SubQ responses
     const analysisJson = {
@@ -154,7 +156,7 @@ describe('ClauseMesh /api/files, SubQ SSE/Snap client, and /api/audit edge guard
             answers: {
               contains_material_conflict_or_gap: { prob_yes: 0.91 },
               valid_conflict: { prob_yes: 0.97 },
-              omission_is_material: { prob_yes: 0.89 },
+              material_omission: { prob_yes: 0.89 },
             },
           }),
           { status: 200 },
@@ -183,8 +185,16 @@ describe('ClauseMesh /api/files, SubQ SSE/Snap client, and /api/audit edge guard
     );
     expect(auditRes.status).toBe(200);
     const cookieHeader = auditRes.headers.get('set-cookie')?.split(';')[0] ?? '';
-    const auditBody = (await auditRes.json()) as { responseId: string; ownershipToken: string; analysis: { contradictions: Array<{ snapProbability?: number }> } };
+    const auditBody = (await auditRes.json()) as {
+      responseId: string;
+      ownershipToken: string;
+      analysis: {
+        contradictions: Array<{ snapProbability?: number }>;
+        omissions: Array<{ snapProbability?: number }>;
+      };
+    };
     expect(auditBody.analysis.contradictions[0]?.snapProbability).toBe(0.97);
+    expect(auditBody.analysis.omissions[0]?.snapProbability).toBe(0.89);
 
     // Chained follow-up using minted cookie & ownershipToken (fresh Response per call)
     vi.stubGlobal(
@@ -225,5 +235,81 @@ describe('ClauseMesh /api/files, SubQ SSE/Snap client, and /api/audit edge guard
     expect(radarDirect.ok).toBe(false);
     expect(verifyDirect.contradictions).toHaveLength(1);
     expect(followDirect.ok).toBe(true);
+  });
+
+  it('rejects private/SSRF SUBQ_BASE_URL, enforces binary /v1/files token budget, and isolates file vs followup tokens', async () => {
+    const prevBase = process.env.SUBQ_BASE_URL;
+    process.env.SUBQ_API_KEY = 'sk-proj-vitest-live-mock-key-123456';
+    try {
+      process.env.SUBQ_BASE_URL = 'https://169.254.169.254/latest';
+      expect(getSubqConfig().configured).toBe(false);
+      process.env.SUBQ_BASE_URL = 'http://127.0.0.1:4010/v1';
+      expect(getSubqConfig().configured).toBe(true);
+    } finally {
+      if (prevBase === undefined) delete process.env.SUBQ_BASE_URL;
+      else process.env.SUBQ_BASE_URL = prevBase;
+    }
+
+    const cfg = getSubqConfig();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ id: 'file_mock_binary_01' }), { status: 200 })),
+    );
+    const upDirect = await uploadNativeFileToSubq('contract.pdf', new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), 'application/pdf', cfg);
+    expect(upDirect.ok).toBe(true);
+
+    const badPdfFd = new FormData();
+    badPdfFd.append('file', new Blob(['NOT_A_PDF']), 'fake.pdf');
+    const badPdfRes = await filesPost(new NextRequest('http://127.0.0.1:3000/api/files', { method: 'POST', body: badPdfFd }));
+    expect(badPdfRes.status).toBe(400);
+
+    const okMdFd = new FormData();
+    okMdFd.append('file', new Blob(['[Page 1] SPA Clause 1']), 'clause.md');
+    const okMdRes = await filesPost(new NextRequest('http://127.0.0.1:3000/api/files', { method: 'POST', body: okMdFd }));
+    expect(okMdRes.status).toBe(200);
+    const upJson = (await okMdRes.json()) as { fileId: string; fileOwnershipToken: string; estimatedTokens: number };
+    expect(upJson.estimatedTokens).toBeGreaterThanOrEqual(128);
+
+    const sess = createSignedSession();
+    const scopedFileTok = createFileOwnershipToken('file_abc1234567', sess.sessionId, 5000);
+    const crossUseRes = await followupPost(
+      new NextRequest('http://127.0.0.1:3000/api/followup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: `cm_session=${sess.cookieValue}` },
+        body: JSON.stringify({
+          previousResponseId: 'file_abc1234567',
+          ownershipToken: scopedFileTok,
+          question: 'Bypass test',
+        }),
+      }),
+    );
+    expect(crossUseRes.status).toBe(403);
+
+    const overPacked = packCorpusContext(
+      {
+        id: 'bin-overflow',
+        title: 'Binary Overflow',
+        domain: 'Test',
+        summary: 'Overflow check',
+        defaultQuestion: 'Audit',
+        auditChecklist: [],
+        documents: [
+          {
+            id: 'd1',
+            name: 'huge.pdf',
+            category: 'uploaded',
+            pageCount: 100,
+            charCount: 0,
+            content: '',
+            sha256Short: '1111111',
+            nativeFileId: 'file_huge_1234567',
+            estimatedBinaryTokens: 3_800_000,
+          },
+        ],
+      },
+      'Check budget',
+    );
+    expect(overPacked.ok).toBe(false);
+    if (!overPacked.ok) expect(overPacked.code).toBe('BUDGET_OVERFLOW');
   });
 });
