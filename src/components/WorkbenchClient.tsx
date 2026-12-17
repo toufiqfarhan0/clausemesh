@@ -10,6 +10,7 @@ import {
   GitBranch,
   ChartBar,
 } from '@phosphor-icons/react';
+import { fetchNdjsonOrJson } from '@/lib/fetch-ndjson';
 import type { LiveCorpusSpec } from '@/lib/preset-view-data';
 import type { LiveAuditResult } from '@/types/clausemesh';
 import { ContradictionGraphSvg } from './ContradictionGraphSvg';
@@ -44,6 +45,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
   const [uploadedDocs, setUploadedDocs] = useState<UploadedDocItem[]>([]);
   const [uploading, setUploading] = useState<boolean>(false);
   const [running, setRunning] = useState<boolean>(false);
+  const [liveStatus, setLiveStatus] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<LiveAuditResult | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -181,6 +183,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
     const controller = new AbortController();
     auditAbortRef.current = controller;
     setRunning(true);
+    setLiveStatus('Running SubQ Savant 1.4 4M synthesis + Snap...');
     setErrorMsg(null);
     try {
       const payload =
@@ -193,7 +196,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
             }
           : {
               mode: 'custom',
-              title: customTitle,
+              title: customTitle.trim() || 'Uploaded Custom Data Room',
               question,
               reasoningEffort,
               documents: uploadedDocs.map((d) => ({
@@ -209,21 +212,18 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
         mode === 'preset'
           ? activePreset.documents.map((d) => ({ name: d.name, content: d.content, nativeFileId: d.nativeFileId, pageCount: d.pageCount }))
           : uploadedDocs.map((d) => ({ name: d.name, content: d.content, nativeFileId: d.nativeFileId, pageCount: undefined }));
-      const res = await fetch('/api/audit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify(payload),
-      });
-      const rawText = await res.text();
-      let json = {} as LiveAuditResult & { error?: string };
-      try {
-        json = JSON.parse(rawText) as LiveAuditResult & { error?: string };
-      } catch {
-        throw new Error(`Audit failed with HTTP ${res.status}`);
-      }
-      if (!res.ok) {
-        throw new Error(json.error || `Audit failed with HTTP ${res.status}`);
+      const { ok, status, data: json } = await fetchNdjsonOrJson<LiveAuditResult & { error?: string }>(
+        '/api/audit',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          onStatus: setLiveStatus,
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!ok) {
+        throw new Error(json.error || `Audit failed with HTTP ${status}`);
       }
       if (auditAbortRef.current !== controller) return;
       setAuditedDocsSnapshot(docsSnap);
@@ -250,6 +250,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
       if (auditAbortRef.current === controller) {
         auditAbortRef.current = null;
         setRunning(false);
+        setLiveStatus(null);
       }
     }
   };
@@ -552,7 +553,7 @@ export function WorkbenchClient({ specs, subqOnline, initialPresetId }: Workbenc
               disabled={running || followUpLoading || (mode === 'custom' && uploadedDocs.length === 0)}
               className="dusk-btn mt-5 w-full"
             >
-              {running ? 'Running live Savant + Snap audit...' : 'Run live Savant 4M audit'}
+              {running ? (liveStatus || 'Running live Savant + Snap audit...') : 'Run live Savant 4M audit'}
             </button>
           </section>
 

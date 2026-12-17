@@ -3,6 +3,21 @@ import http2 from 'node:http2';
 
 const BASE = process.env.CLAUSEMESH_URL || 'http://127.0.0.1:3000';
 
+function parseResponsePayload(text, httpStatus) {
+  if (!text) return { status: httpStatus, json: null };
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(lines[i]);
+      if (parsed && parsed.type === 'result' && 'body' in parsed) {
+        return { status: parsed.status ?? httpStatus, json: parsed.body };
+      }
+      if (lines.length === 1) return { status: httpStatus, json: parsed };
+    } catch {}
+  }
+  return { status: httpStatus, json: JSON.parse(text) };
+}
+
 function h2Json(urlStr, method, headers, bodyStr) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -34,7 +49,8 @@ function h2Json(urlStr, method, headers, bodyStr) {
     req.on('end', () => {
       cleanup();
       const text = Buffer.concat(chunks).toString('utf8');
-      resolve({ status, json: text ? JSON.parse(text) : null, cookie });
+      const parsed = parseResponsePayload(text, status);
+      resolve({ status: parsed.status, json: parsed.json, cookie });
     });
     req.on('error', (e) => { cleanup(); reject(e); });
     if (bodyStr) req.write(bodyStr);
@@ -58,7 +74,8 @@ async function fetchJson(path, init = {}) {
   headers.set('Connection', 'close');
   const res = await fetch(url, { ...init, headers });
   const text = await res.text();
-  return { status: res.status, json: text ? JSON.parse(text) : null, cookie: res.headers.get('set-cookie') };
+  const parsed = parseResponsePayload(text, res.status);
+  return { status: parsed.status, json: parsed.json, cookie: res.headers.get('set-cookie') };
 }
 
 async function run() {
@@ -110,7 +127,7 @@ async function run() {
   // Live full corpus audit test
   const liveAudit = await fetchJson('/api/audit', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson, application/json' },
     body: JSON.stringify({ mode: 'preset', presetId: 'ma-acquisition-room', reasoningEffort: 'low' }),
   });
   assert.equal(liveAudit.status, 200, `Live audit failed: ${JSON.stringify(liveAudit.json)}`);

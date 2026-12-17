@@ -142,18 +142,36 @@ async function runPresetViaLocalServerOrDirect() {
   const auditUrl = `${target}/api/audit`;
   const payloadStr = JSON.stringify({ mode: 'preset', presetId, reasoningEffort: 'low' });
   const res = auditUrl.startsWith('https://')
-    ? await requestHttpsHttp2(auditUrl, 'POST', { 'content-type': 'application/json' }, payloadStr)
-    : await fetch(auditUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payloadStr });
+    ? await requestHttpsHttp2(auditUrl, 'POST', { 'content-type': 'application/json', accept: 'application/x-ndjson, application/json' }, payloadStr)
+    : await fetch(auditUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson, application/json' }, body: payloadStr });
   const bodyText = await res.text();
+  let effectiveStatus = res.status;
   let body = {};
   try {
-    body = bodyText ? JSON.parse(bodyText) : {};
+    const lines = bodyText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let parsed = null;
+    for (let idx = lines.length - 1; idx >= 0; idx -= 1) {
+      try {
+        const frame = JSON.parse(lines[idx]);
+        if (frame && frame.type === 'result' && 'body' in frame) {
+          effectiveStatus = frame.status ?? res.status;
+          parsed = frame.body;
+          break;
+        }
+        if (lines.length === 1) {
+          parsed = frame;
+          break;
+        }
+      } catch {}
+    }
+    if (!parsed) throw new Error('non-json');
+    body = parsed;
   } catch {
     console.error(`Audit error (${res.status}): non-JSON response`);
     process.exit(1);
   }
-  if (!res.ok) {
-    console.error(`Audit error (${res.status}):`, body);
+  if (effectiveStatus < 200 || effectiveStatus >= 300) {
+    console.error(`Audit error (${effectiveStatus}):`, body);
     process.exit(1);
   }
   console.log(JSON.stringify({

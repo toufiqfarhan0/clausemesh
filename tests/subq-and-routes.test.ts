@@ -12,6 +12,7 @@ import {
   verifyFindingsWithSnap,
 } from '@/lib/subq-client';
 import { createFileOwnershipToken, createSignedSession } from '@/lib/session-auth';
+import { createNdjsonStreamResponse, wantsNdjsonStream } from '@/lib/ndjson-stream';
 import { getCorpusPresetById } from '@/lib/corpora';
 import { packCorpusContext } from '@/lib/corpus-packer';
 
@@ -311,5 +312,18 @@ describe('ClauseMesh /api/files, SubQ SSE/Snap client, and /api/audit edge guard
     );
     expect(overPacked.ok).toBe(false);
     if (!overPacked.ok) expect(overPacked.code).toBe('BUDGET_OVERFLOW');
+
+    const ndReq = new NextRequest('http://127.0.0.1:3000/api/audit', {
+      headers: { Accept: 'application/x-ndjson, application/json' },
+    });
+    expect(wantsNdjsonStream(ndReq)).toBe(true);
+    const ndRes = createNdjsonStreamResponse(async (emit) => {
+      emit('Auditing corpus');
+      return { status: 200, body: { runId: 'cm_ndjson' } };
+    });
+    expect(ndRes.headers.get('content-type')).toContain('application/x-ndjson');
+    const ndText = await ndRes.text();
+    expect(ndText).toContain('"type":"status"');
+    expect(ndText).toContain('"runId":"cm_ndjson"');
   });
 });

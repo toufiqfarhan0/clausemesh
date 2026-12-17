@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getCorpusPresetById } from '@/lib/corpora';
 import { packCorpusContext } from '@/lib/corpus-packer';
+import { createNdjsonStreamResponse, wantsNdjsonStream } from '@/lib/ndjson-stream';
 import { runCorpusRagBaseline } from '@/lib/rag-baseline';
 import {
   checkRateLimit,
@@ -192,60 +193,82 @@ export async function POST(req: NextRequest) {
   }
 
   const ragBaseline = runCorpusRagBaseline(corpus, question, 5);
-
-  // Run full-corpus Savant synthesis and parallel Snap document radar simultaneously
-  const [savantRes, snapRes] = await Promise.all([
-    analyzeCorpusWithSavant(packedRes.data, config, effort, req.signal),
-    scoreDocumentsWithSnap(corpus, question, config, req.signal),
-  ]);
-  if (!savantRes.ok) {
-    return NextResponse.json({ error: savantRes.error }, { status: 502 });
-  }
-  if (!snapRes.ok) {
-    return NextResponse.json({ error: snapRes.error }, { status: 502 });
-  }
-  if (!isValidSubqId(savantRes.data.responseId)) {
-    return NextResponse.json({ error: 'SubQ Savant returned invalid responseId.' }, { status: 502 });
-  }
-
-  const verified = await verifyFindingsWithSnap(
-    savantRes.data.analysis.contradictions,
-    savantRes.data.analysis.omissions,
-    config,
-    req.signal,
-  );
-  const snapScores = snapRes.data;
-
   const existingSession = verifySignedSessionCookie(req.cookies.get(SESSION_COOKIE_NAME)?.value);
   const newSession = existingSession ? null : createSignedSession();
   const activeSessionId = existingSession ?? newSession!.sessionId;
-  const ownershipToken = createOwnershipToken(savantRes.data.responseId, activeSessionId);
 
-  const { contextBody: _omit, ...packedSummary } = packedRes.data;
-  void _omit;
+  const execute = async (emitStatus?: (message: string) => void): Promise<{ status: number; body: LiveAuditResult | { error: string } }> => {
+    emitStatus?.('Running SubQ Savant 1.4 4M synthesis & Snap document radar in parallel...');
+    const [savantRes, snapRes] = await Promise.all([
+      analyzeCorpusWithSavant(packedRes.data, config, effort, req.signal),
+      scoreDocumentsWithSnap(corpus, question, config, req.signal),
+    ]);
+    if (!savantRes.ok) {
+      return { status: 502, body: { error: savantRes.error } };
+    }
+    if (!snapRes.ok) {
+      return { status: 502, body: { error: snapRes.error } };
+    }
+    if (!isValidSubqId(savantRes.data.responseId)) {
+      return { status: 502, body: { error: 'SubQ Savant returned invalid responseId.' } };
+    }
 
-  const result: LiveAuditResult = {
-    runId: `cm_${randomUUID().slice(0, 8)}`,
-    mode: 'live-subq',
-    corpusTitle: corpus.title,
-    responseId: savantRes.data.responseId,
-    conversationId: savantRes.data.conversationId,
-    ownershipToken,
-    packed: packedSummary,
-    analysis: {
-      ...savantRes.data.analysis,
-      contradictions: verified.contradictions,
-      omissions: verified.omissions,
-    },
-    snapScores,
-    ragBaseline,
-    usage: savantRes.data.usage,
-    followUps: [],
-    ...(verified.snapWarnings.length > 0 ? { snapWarnings: verified.snapWarnings } : {}),
+    emitStatus?.('Verifying extracted contradictions & omissions via SubQ Snap...');
+    const verified = await verifyFindingsWithSnap(
+      savantRes.data.analysis.contradictions,
+      savantRes.data.analysis.omissions,
+      config,
+      req.signal,
+    );
+    const snapScores = snapRes.data;
+    const ownershipToken = createOwnershipToken(savantRes.data.responseId, activeSessionId);
+
+    const { contextBody: _omit, ...packedSummary } = packedRes.data;
+    void _omit;
+
+    const result: LiveAuditResult = {
+      runId: `cm_${randomUUID().slice(0, 8)}`,
+      mode: 'live-subq',
+      corpusTitle: corpus.title,
+      responseId: savantRes.data.responseId,
+      conversationId: savantRes.data.conversationId,
+      ownershipToken,
+      packed: packedSummary,
+      analysis: {
+        ...savantRes.data.analysis,
+        contradictions: verified.contradictions,
+        omissions: verified.omissions,
+      },
+      snapScores,
+      ragBaseline,
+      usage: savantRes.data.usage,
+      followUps: [],
+      ...(verified.snapWarnings.length > 0 ? { snapWarnings: verified.snapWarnings } : {}),
+    };
+    return { status: 200, body: result };
   };
 
-  const response = NextResponse.json(result);
-  if (newSession) {
+  if (wantsNdjsonStream(req)) {
+    const cookieProbe = NextResponse.json({ ok: true });
+    if (newSession) {
+      cookieProbe.cookies.set(SESSION_COOKIE_NAME, newSession.cookieValue, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        path: '/',
+        maxAge: SESSION_MAX_AGE_SECONDS,
+      });
+    }
+    const setCookieHeader = cookieProbe.headers.get('set-cookie');
+    return createNdjsonStreamResponse(execute, {
+      signal: req.signal,
+      headers: setCookieHeader ? { 'Set-Cookie': setCookieHeader } : undefined,
+    });
+  }
+
+  const out = await execute();
+  const response = NextResponse.json(out.body, { status: out.status });
+  if (newSession && out.status === 200) {
     response.cookies.set(SESSION_COOKIE_NAME, newSession.cookieValue, {
       httpOnly: true,
       sameSite: 'lax',
